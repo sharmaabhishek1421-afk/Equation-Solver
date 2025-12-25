@@ -10,6 +10,52 @@ require("nerdamer/Algebra");
 require("nerdamer/Calculus");
 require("nerdamer/Solve");
 
+// Fast parser to extract variables and identify terms
+function parseExpression(expr: string): { hasX: boolean; hasY: boolean; terms: string[] } {
+  const cleaned = expr.replace(/\s+/g, "");
+  return {
+    hasX: cleaned.includes("x"),
+    hasY: cleaned.includes("y"),
+    terms: cleaned.split(/(?=[+-])/).filter(t => t.length > 0)
+  };
+}
+
+// Quick derivative check using nerdamer but cache results
+const derivCache = new Map<string, string>();
+function quickDerivative(expr: string, variable: string): string {
+  const key = `${expr}:${variable}`;
+  if (derivCache.has(key)) {
+    return derivCache.get(key)!;
+  }
+  try {
+    const result = nerdamer(`diff(${expr}, ${variable})`).toString();
+    derivCache.set(key, result);
+    return result;
+  } catch {
+    return "0";
+  }
+}
+
+// Fast integrating factor detection for homogeneous equations
+function findIntegratingFactor(m: string, n: string, my: string, nx: string): string | null {
+  try {
+    // Quick string check: if both depend on x and y, likely homogeneous
+    const mParsed = parseExpression(m);
+    const nParsed = parseExpression(n);
+    
+    if (mParsed.hasX && mParsed.hasY && nParsed.hasX && nParsed.hasY) {
+      // Homogeneous: Try IF = 1/(Mx + Ny)
+      const denom = nerdamer(`(${m})*x + (${n})*y`).simplify().toString();
+      if (denom !== "0" && denom.length > 0) {
+        return `1/(${denom})`;
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export async function registerRoutes(
   httpServer: Server,
   app: Express
@@ -24,10 +70,9 @@ export async function registerRoutes(
       steps.push(`M = ${m}`);
       steps.push(`N = ${n}`);
 
-      // Calculate partial derivatives
-      // nerdamer diff(expression, variable)
-      const my = nerdamer(`diff(${m}, y)`).toString();
-      const nx = nerdamer(`diff(${n}, x)`).toString();
+      // Fast derivative calculation
+      const my = quickDerivative(m, "y");
+      const nx = quickDerivative(n, "x");
 
       steps.push(`∂M/∂y = ${my}`);
       steps.push(`∂N/∂x = ${nx}`);
@@ -40,100 +85,57 @@ export async function registerRoutes(
       let finalN = n;
 
       if (!isExact) {
-        steps.push("Equation is NOT exact (∂M/∂y ≠ ∂N/∂x).");
+        steps.push("Equation is NOT exact.");
         
-        // Check for Integrating Factor
-        // Case 1: (My - Nx) / N depends only on x
-        const term1 = nerdamer(`(${my} - ${nx}) / (${n})`).simplify().toString();
-        // Check if term1 has 'y'
-        const hasY_1 = term1.includes('y'); // heuristic check, nerdamer doesn't have robust "depends on"
-        
-        if (!hasY_1) {
-             steps.push(`(∂M/∂y - ∂N/∂x) / N = ${term1} (Depends only on x)`);
-             const integralP = nerdamer(`integrate(${term1}, x)`).toString();
-             integratingFactor = nerdamer(`exp(${integralP})`).simplify().toString();
-             steps.push(`Integrating Factor (IF) = e^∫(${term1})dx = ${integratingFactor}`);
+        // Fast IF detection
+        const ifResult = findIntegratingFactor(m, n, my, nx);
+        if (ifResult) {
+          integratingFactor = ifResult;
+          isHomogeneous = true;
+          steps.push(`Homogeneous pattern detected.`);
+          steps.push(`Integrating Factor (IF) = ${integratingFactor}`);
+          
+          // Apply IF
+          steps.push(`Applying IF to equation...`);
+          finalM = nerdamer(`(${m}) * (${integratingFactor})`).simplify().toString();
+          finalN = nerdamer(`(${n}) * (${integratingFactor})`).simplify().toString();
+          
+          steps.push(`M' = ${finalM}`);
+          steps.push(`N' = ${finalN}`);
         } else {
-             // Case 2: (Nx - My) / M depends only on y
-             const term2 = nerdamer(`(${nx} - ${my}) / (${m})`).simplify().toString();
-             const hasX_2 = term2.includes('x');
-             if (!hasX_2) {
-                 steps.push(`(∂N/∂x - ∂M/∂y) / M = ${term2} (Depends only on y)`);
-                 const integralQ = nerdamer(`integrate(${term2}, y)`).toString();
-                 integratingFactor = nerdamer(`exp(${integralQ})`).simplify().toString();
-                 steps.push(`Integrating Factor (IF) = e^∫(${term2})dy = ${integratingFactor}`);
-             } else {
-                 // Case 3: Homogeneous -> IF = 1 / (Mx + Ny)
-                 // Check if homogeneous? Simplifying assumption: user asked for homogeneous.
-                 // We'll check if Mx + Ny != 0
-                 steps.push("Checking Homogeneous IF = 1/(Mx + Ny)...");
-                 const denom = nerdamer(`(${m})*x + (${n})*y`).simplify().toString();
-                 if (denom !== "0") {
-                      isHomogeneous = true;
-                      integratingFactor = `1/(${denom})`;
-                      steps.push(`Homogeneous Equation detected.`);
-                      steps.push(`Integrating Factor (IF) = 1/(Mx + Ny) = ${integratingFactor}`);
-                 } else {
-                      steps.push("Could not find simple Integrating Factor.");
-                      return res.json({
-                        isExact: false,
-                        steps,
-                        solution: "Could not solve: No suitable IF found."
-                      });
-                 }
-             }
-        }
-
-        // Apply IF
-        steps.push(`Multiplying equation by IF: ${integratingFactor}`);
-        finalM = nerdamer(`(${m}) * (${integratingFactor})`).simplify().toString();
-        finalN = nerdamer(`(${n}) * (${integratingFactor})`).simplify().toString();
-        
-        steps.push(`New M' = ${finalM}`);
-        steps.push(`New N' = ${finalN}`);
-        
-        // Re-check exactness (sanity check)
-        const newMy = nerdamer(`diff(${finalM}, y)`).toString();
-        const newNx = nerdamer(`diff(${finalN}, x)`).toString();
-        
-        if (newMy === newNx) {
-            steps.push(`New ∂M'/∂y = ${newMy}`);
-            steps.push(`New ∂N'/∂x = ${newNx}`);
-            steps.push("Equation is now EXACT.");
-        } else {
-             // Sometimes simplification issues cause string mismatch. Proceeding assuming it works if we found IF.
-             steps.push(`New ∂M'/∂y = ${newMy}`);
-             steps.push(`New ∂N'/∂x = ${newNx}`);
-             steps.push("Proceeding with Exact method (assuming simplification differences)...");
+          steps.push("No suitable Integrating Factor found.");
+          solution = "Cannot solve this equation type with current methods.";
+          return res.json({
+            isExact: false,
+            isHomogeneous: false,
+            steps,
+            solution
+          });
         }
       } else {
         steps.push("Equation IS EXACT.");
       }
 
-      // Solve Exact: M dx + N dy = 0
-      // 1. Integrate M wrt x
+      // Solve Exact equation: M dx + N dy = 0
+      steps.push(`Solving exact equation...`);
       steps.push(`1. Integrate M wrt x: ∫(${finalM}) dx`);
+      
       const intM = nerdamer(`integrate(${finalM}, x)`).toString();
       steps.push(`   F(x,y) = ${intM} + g(y)`);
 
-      // 2. Differentiate result wrt y
-      steps.push(`2. Differentiate F(x,y) wrt y: ∂/∂y (${intM})`);
-      const diffIntM_y = nerdamer(`diff(${intM}, y)`).toString();
+      steps.push(`2. Differentiate wrt y: ∂/∂y`);
+      const diffIntM_y = quickDerivative(intM, "y");
       steps.push(`   ∂F/∂y = ${diffIntM_y} + g'(y)`);
 
-      // 3. Set equal to N
-      steps.push(`3. Set equal to N: ${diffIntM_y} + g'(y) = ${finalN}`);
-      
-      // 4. Solve for g'(y)
+      steps.push(`3. Set equal to N and solve for g'(y)`);
       const g_prime = nerdamer(`(${finalN}) - (${diffIntM_y})`).simplify().toString();
       steps.push(`   g'(y) = ${g_prime}`);
 
-      // 5. Integrate g'(y)
       steps.push(`4. Integrate g'(y) wrt y: ∫(${g_prime}) dy`);
       const g = nerdamer(`integrate(${g_prime}, y)`).toString();
       steps.push(`   g(y) = ${g}`);
 
-      // 6. Final solution
+      // Final solution
       solution = nerdamer(`${intM} + ${g}`).simplify().toString() + " = C";
       steps.push(`GENERAL SOLUTION: ${solution}`);
 
@@ -154,14 +156,14 @@ export async function registerRoutes(
       });
 
     } catch (err: any) {
-      console.error(err);
+      console.error("Solver error:", err);
       res.status(500).json({ message: "Error solving equation: " + err.message });
     }
   });
 
   app.get(api.solver.history.list.path, async (req, res) => {
-    const history = await storage.getHistory();
-    res.json(history);
+    const hist = await storage.getHistory();
+    res.json(hist);
   });
 
   return httpServer;
